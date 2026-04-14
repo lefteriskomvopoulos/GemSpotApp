@@ -1,7 +1,9 @@
 <script lang="ts">
 	import LocationCard from '$lib/components/cards/LocationCard.svelte';
+	import MLRecommendationCard from '$lib/components/MLRecommendationCard.svelte';
 	import type { PageData } from './$types';
 	import { t } from 'svelte-i18n';
+	import { onMount } from 'svelte';
 
 	// Icons
 	import FlagCheckeredVariantIcon from '~icons/mdi/flag-checkered-variant';
@@ -10,8 +12,25 @@
 	import MapMarkerStarOutline from '~icons/mdi/map-marker-star-outline';
 	import CalendarClock from '~icons/mdi/calendar-clock';
 	import Plus from '~icons/mdi/plus';
+	import Compass from '~icons/mdi/compass-outline';
 
 	export let data: PageData;
+
+	let mlRecommendations: any[] = [];
+	let mlLoading = true;
+
+	onMount(async () => {
+		try {
+			const res = await fetch('/api/ml/recommendations/?page_size=6');
+			if (res.ok) {
+				mlRecommendations = await res.json();
+			}
+		} catch (_) {
+			// recommendations are non-critical — fail silently
+		} finally {
+			mlLoading = false;
+		}
+	});
 
 	const user = data.user;
 	const recentAdventures = data.props.adventures;
@@ -177,6 +196,40 @@
 						<div class="adventure-card">
 							<LocationCard {adventure} readOnly user={null} />
 						</div>
+					{/each}
+				</div>
+			</div>
+		{/if}
+
+		<!-- ML Recommendations Section -->
+		{#if mlLoading}
+			<div class="mb-8">
+				<div class="flex items-center gap-3 mb-6">
+					<div class="p-2 bg-secondary/10 rounded-xl">
+						<Compass class="w-6 h-6 text-secondary" />
+					</div>
+					<h2 class="text-3xl font-bold">Discover Places</h2>
+				</div>
+				<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+					{#each Array(6) as _}
+						<div class="card bg-base-100 border border-base-300 shadow animate-pulse h-32"></div>
+					{/each}
+				</div>
+			</div>
+		{:else if mlRecommendations.length > 0}
+			<div class="mb-8">
+				<div class="flex items-center gap-3 mb-6">
+					<div class="p-2 bg-secondary/10 rounded-xl">
+						<Compass class="w-6 h-6 text-secondary" />
+					</div>
+					<div>
+						<h2 class="text-3xl font-bold">Discover Places</h2>
+						<p class="text-base-content/60">Popular spots you might enjoy</p>
+					</div>
+				</div>
+				<div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+					{#each mlRecommendations as loc}
+						<MLRecommendationCard location={loc} />
 					{/each}
 				</div>
 			</div>

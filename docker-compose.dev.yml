@@ -1,10 +1,10 @@
 services:
   web:
-    build: ./frontend/
-    image: ghcr.io/seanmorley15/adventurelog-frontend:latest
+    image: node:22-slim
     container_name: adventurelog-frontend
     restart: unless-stopped
     user: root
+    entrypoint: ""
     env_file: .env
     environment:
       - CI=true
@@ -15,27 +15,43 @@ services:
       - server
     volumes:
       - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
       - pnpm_store:/pnpm-store
-    command: sh -c "mkdir -p /pnpm-store && chown -R node:node /pnpm-store && su node -c 'pnpm config set store-dir /pnpm-store && pnpm install --frozen-lockfile && pnpm exec vite dev --host 0.0.0.0 --port 3000 --strictPort'"
+    working_dir: /app
+    command: sh -c "corepack enable && corepack prepare pnpm@10.32.1 --activate && pnpm config set store-dir /pnpm-store && pnpm install --frozen-lockfile && pnpm exec vite dev --host 0.0.0.0 --port 3000 --strictPort"
 
   db:
     image: postgis/postgis:16-3.5
     container_name: adventurelog-db
     restart: unless-stopped
     env_file: .env
+    ports:
+      - "5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data/
+      # ML pipeline tables — only applied on a fresh (empty) data volume
+      - ../../travel_final/init_sql/00_create_app_tables.sql:/docker-entrypoint-initdb.d/10_ml_pipeline_tables.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   server:
     build: ./backend/
     image: ghcr.io/seanmorley15/adventurelog-backend:latest
     container_name: adventurelog-backend
     restart: unless-stopped
+    entrypoint: ""   # clear the image's entrypoint; the command below owns startup
     env_file: .env
     environment:
       - DJANGO_SUPERUSER_USERNAME=${DJANGO_ADMIN_USERNAME}
       - DJANGO_SUPERUSER_PASSWORD=${DJANGO_ADMIN_PASSWORD}
       - DJANGO_SUPERUSER_EMAIL=${DJANGO_ADMIN_EMAIL}
+      # ML pipeline settings (consumed by the new ml_recommendations Django app)
+      - ML_API_URL=http://ml-api:8000
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
     ports:
       - "${BACKEND_PORT:-8016}:8000"
     depends_on:
@@ -47,13 +63,212 @@ services:
       sh -c "memcached -u nobody -m 64 -p 11211 -d;
       until pg_isready -h db -p 5432 >/dev/null 2>&1; do sleep 1; done;
       python manage.py migrate --noinput;
+      python manage.py ml_init_tables;
       python manage.py shell -c \"from worldtravel.models import Country; import sys; sys.exit(0 if Country.objects.exists() else 1)\" || python manage.py download-countries;
       if [ -n \"$$DJANGO_SUPERUSER_USERNAME\" ] && [ -n \"$$DJANGO_SUPERUSER_PASSWORD\" ] && [ -n \"$$DJANGO_SUPERUSER_EMAIL\" ]; then
         python manage.py createsuperuser --noinput --username \"$$DJANGO_SUPERUSER_USERNAME\" --email \"$$DJANGO_SUPERUSER_EMAIL\" || true;
       fi;
       python manage.py runserver 0.0.0.0:8000"
 
+  minio:
+    image: minio/minio:latest
+    container_name: adventurelog-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: password
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  minio-init:
+    image: minio/mc:latest
+    container_name: adventurelog-minio-init
+    restart: "no"
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set myminio http://minio:9000 admin password &&
+      mc mb --ignore-existing myminio/agent-datalake
+      "
+
+  etl-job:
+    build:
+      context: ../../travel_final
+      dockerfile: Dockerfile.etl.cpu
+    container_name: adventurelog-etl
+    restart: "no"
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
+      - ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=admin
+      - AWS_SECRET_ACCESS_KEY=password
+      # Limit to 2 states and 10 000 rows each for a fast seed run
+      - ETL_STATES=Rhode_Island,Vermont
+      - ETL_NROWS=2000
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+
+  adminer:
+    image: adminer:latest
+    container_name: adventurelog-adminer
+    restart: unless-stopped
+    ports:
+      - "5050:8080"
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ==========================================
+  # ML PIPELINE SERVICES
+  # ==========================================
+
+  redpanda-console:
+    image: docker.redpanda.com/redpandadata/console:latest
+    container_name: adventurelog-redpanda-console
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - KAFKA_BROKERS=redpanda:9092
+    depends_on:
+      redpanda:
+        condition: service_healthy
+
+  redisinsight:
+    image: redis/redisinsight:latest
+    container_name: adventurelog-redisinsight
+    restart: unless-stopped
+    ports:
+      - "5540:5540"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  redis:
+    image: redis:7-alpine
+    container_name: adventurelog-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    command: redis-server --appendonly yes
+
+  redpanda-init:
+    image: busybox:latest
+    container_name: adventurelog-redpanda-init
+    privileged: true
+    # Kernel tuning for Redpanda — failure is non-fatal (Docker Desktop may ignore it)
+    command: sh -c "sysctl -w fs.aio-max-nr=2822656 || true"
+    restart: "no"
+
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v25.3.7
+    container_name: adventurelog-redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --mode dev-container
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+    ports:
+      - "19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    depends_on:
+      redpanda-init:
+        condition: service_completed_successfully
+
+  ml-api:
+    build:
+      context: ../../travel_final
+      dockerfile: api_v2/Dockerfile
+    container_name: adventurelog-ml-api
+    restart: unless-stopped
+    ports:
+      - "8100:8000"
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
+      - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
+      - KAFKA_TOPIC_CLICKS=adventurelog.clicks
+      - KAFKA_TOPIC_COMMENTS=adventurelog.comments
+      - KAFKA_TOPIC_RATES=adventurelog.rates
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      db:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  ml-consumer:
+    build:
+      context: ../../travel_final/stream_consumer
+      dockerfile: Dockerfile
+    container_name: adventurelog-ml-consumer
+    restart: unless-stopped
+    environment:
+      - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
+      - KAFKA_TOPICS=adventurelog.clicks,adventurelog.comments,adventurelog.rates
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
+      - LOG_LEVEL=INFO
+      # MinIO env vars — only needed for the weekly batch upload (fires after 7 days);
+      # set to dummy values so the boto3 client initialises without error.
+      - ENDPOINT_URL=http://localhost:9000
+      - AWS_ACCESS_KEY_ID=dummy
+      - AWS_SECRET_ACCESS_KEY=dummy
+    depends_on:
+      redpanda:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+
 volumes:
   postgres_data:
   adventurelog_media:
   pnpm_store:
+  redis_data:
+  minio_data:
+  frontend_node_modules:

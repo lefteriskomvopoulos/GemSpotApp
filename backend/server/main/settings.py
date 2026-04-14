@@ -70,6 +70,7 @@ INSTALLED_APPS = (
     'users',
     'integrations',
     'django.contrib.gis',
+    'ml_recommendations',
     # 'achievements', # Not done yet, will be added later in a future update
     'widget_tweaks',
     'slippers',
