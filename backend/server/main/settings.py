@@ -402,3 +402,8 @@ COUNTRY_REGION_JSON_VERSION = 'v3.1'
 GOOGLE_MAPS_API_KEY = getenv('GOOGLE_MAPS_API_KEY', '')
 STRAVA_CLIENT_ID = getenv('STRAVA_CLIENT_ID', '')
 STRAVA_CLIENT_SECRET = getenv('STRAVA_CLIENT_SECRET', '')
+
+# GemSpot ML Serving
+ML_SERVING_URL = getenv('ML_SERVING_URL', 'http://localhost:8050')
+# ML event pipeline (Kafka producer gateway)
+ML_API_URL = getenv('ML_API_URL', 'http://localhost:8100')

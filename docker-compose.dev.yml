@@ -30,7 +30,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data/
       # ML pipeline tables — only applied on a fresh (empty) data volume
-      - ../../travel_final/init_sql/00_create_app_tables.sql:/docker-entrypoint-initdb.d/10_ml_pipeline_tables.sql
+      - ../travel_final/init_sql/00_create_app_tables.sql:/docker-entrypoint-initdb.d/10_ml_pipeline_tables.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
       interval: 5s
@@ -52,10 +52,13 @@ services:
       - ML_API_URL=http://ml-api:8000
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+      # GemSpot ML Serving
+      - ML_SERVING_URL=http://ml-serving:8000
     ports:
       - "${BACKEND_PORT:-8016}:8000"
     depends_on:
       - db
+      - ml-serving
     volumes:
       - ./backend/server:/code
       - adventurelog_media:/code/media/
@@ -104,7 +107,7 @@ services:
 
   etl-job:
     build:
-      context: ../../travel_final
+      context: ../travel_final
       dockerfile: Dockerfile.etl.cpu
     container_name: adventurelog-etl
     restart: "no"
@@ -113,9 +116,10 @@ services:
       - ENDPOINT_URL=http://minio:9000
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
-      # Limit to 2 states and 10 000 rows each for a fast seed run
-      - ETL_STATES=Rhode_Island,Vermont
-      - ETL_NROWS=2000
+      # All 51 states/DC — ETL_STATES omitted so script defaults to _ALL_STATES
+      - ETL_NROWS=1000
+    volumes:
+      - ../travel_final/etl.py:/app/etl.py
     depends_on:
       db:
         condition: service_healthy
@@ -212,7 +216,7 @@ services:
 
   ml-api:
     build:
-      context: ../../travel_final
+      context: ../travel_final
       dockerfile: api_v2/Dockerfile
     container_name: adventurelog-ml-api
     restart: unless-stopped
@@ -241,7 +245,7 @@ services:
 
   ml-consumer:
     build:
-      context: ../../travel_final/stream_consumer
+      context: ../travel_final/stream_consumer
       dockerfile: Dockerfile
     container_name: adventurelog-ml-consumer
     restart: unless-stopped
@@ -264,6 +268,32 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
+
+  # ==========================================
+  # GEMSPOT ML SERVING
+  # ==========================================
+
+  ml-serving:
+    build: ./ml-serving/
+    container_name: adventurelog-ml-serving
+    restart: unless-stopped
+    environment:
+      - MODEL_PATH=/models/gemspot_xgb.json
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=INFO
+    ports:
+      - "${ML_SERVING_PORT:-8050}:8000"
+    volumes:
+      - ./ml-serving/app:/opt/gemspot/app
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
 
 volumes:
   postgres_data:

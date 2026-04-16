@@ -7,6 +7,32 @@ from django.db.models.signals import pre_delete
 
 User = get_user_model()
 
+
+@receiver(post_save, sender=User)
+def sync_new_user_to_ml_pipeline(sender, instance, created, **kwargs):
+    """
+    When a new AdventureLog user registers, insert a corresponding row into
+    the ML pipeline's `users` table so their interactions (rates, clicks) can
+    be tracked and their preference vector can be built over time.
+    Uses ON CONFLICT DO NOTHING — safe to call multiple times.
+    """
+    if not created:
+        return
+    try:
+        from django.db import connection
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO users (id, username, personal_preferences, visit_count)
+                VALUES (%s, %s, NULL, 0)
+                ON CONFLICT (id) DO NOTHING
+                """,
+                [str(instance.uuid), instance.username],
+            )
+    except Exception:
+        # Non-critical — never break registration if ML table is unavailable
+        pass
+
 def _sync_user_email(user: AbstractUser):
     from allauth.account.models import EmailAddress  # local import to avoid early import issues
 

@@ -19,11 +19,39 @@
 	let mlRecommendations: any[] = [];
 	let mlLoading = true;
 
+	// Default centre: Providence, RI — matches ETL-loaded states (Rhode Island / Vermont)
+	const DEFAULT_LAT = 41.824;
+	const DEFAULT_LON = -71.412;
+
+	function getCoords(): Promise<{ lat: number; lon: number }> {
+		return new Promise((resolve) => {
+			if (!navigator.geolocation) return resolve({ lat: DEFAULT_LAT, lon: DEFAULT_LON });
+			navigator.geolocation.getCurrentPosition(
+				(pos) => resolve({ lat: pos.coords.latitude, lon: pos.coords.longitude }),
+				() => resolve({ lat: DEFAULT_LAT, lon: DEFAULT_LON }),
+				{ timeout: 4000 }
+			);
+		});
+	}
+
 	onMount(async () => {
 		try {
-			const res = await fetch('/api/ml/recommendations/?page_size=6');
+			const { lat, lon } = await getCoords();
+			const res = await fetch(
+				`/api/gemspot/?lat=${lat}&lon=${lon}&radius_km=100&top_k=6`
+			);
 			if (res.ok) {
-				mlRecommendations = await res.json();
+				const data = await res.json();
+				mlRecommendations = (data.gem_cards ?? []).map((c: any) => ({
+					id: c.gmap_id,
+					name: c.name,
+					latitude: c.latitude,
+					longitude: c.longitude,
+					category: c.category,
+					avg_rating: c.avg_rating,
+					location_popularity: c.num_reviews,
+					price: null
+				}));
 			}
 		} catch (_) {
 			// recommendations are non-critical — fail silently

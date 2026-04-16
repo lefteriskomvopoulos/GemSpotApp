@@ -19,7 +19,7 @@
 	import CollectionAllItems from '$lib/components/collections/CollectionAllItems.svelte';
 	import CollectionItineraryPlanner from '$lib/components/collections/CollectionItineraryPlanner.svelte';
 	import CollectionRecommendationView from '$lib/components/CollectionRecommendationView.svelte';
-	import CollectionMap from '$lib/components/collections/CollectionMap.svelte';
+import CollectionMap from '$lib/components/collections/CollectionMap.svelte';
 	import CollectionStats from '$lib/components/collections/CollectionStats.svelte';
 	import LocationLink from '$lib/components/LocationLink.svelte';
 	import { getBasemapUrl } from '$lib';
@@ -1261,6 +1261,8 @@
 				{#if currentView === 'recommendations'}
 					<CollectionRecommendationView bind:collection user={data.user} />
 				{/if}
+
+
 			</div>
 
 			<!-- Right Column - Sidebar -->
