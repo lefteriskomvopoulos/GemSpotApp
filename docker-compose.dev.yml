@@ -106,6 +106,18 @@ services:
       mc mb --ignore-existing myminio/agent-datalake
       "
 
+  db-init:
+    image: postgis/postgis:16-3.5
+    container_name: adventurelog-db-init
+    restart: "no"
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "psql postgresql://$$POSTGRES_USER:$$POSTGRES_PASSWORD@db:5432/postgres
+      -c 'CREATE DATABASE iceberg_catalog' 2>&1 | grep -v 'already exists' || true"
+
   etl-job:
     build:
       context: ../travel_final
@@ -295,6 +307,8 @@ services:
         condition: service_healthy
       minio-init:
         condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
 
   data-generator:
     build:
@@ -354,6 +368,8 @@ services:
       GF_SECURITY_ADMIN_PASSWORD: admin
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
     depends_on:
       - prometheus
 
