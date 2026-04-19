@@ -15,7 +15,14 @@ import numpy as np
 import requests
 import xgboost as xgb
 
-from .config import MODEL_PATH, ONNX_MODEL_PATH, SERVING_BACKEND, TRITON_MODEL_NAME, TRITON_URL
+from .config import (
+    MODEL_PATH,
+    MODEL_VERSION,
+    ONNX_MODEL_PATH,
+    SERVING_BACKEND,
+    TRITON_MODEL_NAME,
+    TRITON_URL,
+)
 from .inference_utils import ALL_FEATURE_NAMES, build_feature_matrix, build_gem_cards
 from .schemas import CandidateDestination, GemCard
 from .vibe_tags import NUM_VIBE_TAGS
@@ -27,8 +34,11 @@ try:
 except Exception:  # pragma: no cover - optional dependency at runtime
     ort = None
 
-MODEL_VERSION = "mock-v1.0"
 SUPPORTED_BACKENDS = {"xgboost", "onnx", "triton"}
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when the configured serving backend is not available."""
 
 
 class GemSpotModel:
@@ -53,8 +63,7 @@ class GemSpotModel:
 
     def _load_xgboost(self, path: str) -> None:
         if not os.path.exists(path):
-            logger.warning("XGBoost model file not found at %s — predictions will be random", path)
-            return
+            raise ModelUnavailableError(f"XGBoost model file not found at {path}")
         self._booster = xgb.Booster()
         self._booster.load_model(path)
         self._loaded = True
@@ -62,11 +71,9 @@ class GemSpotModel:
 
     def _load_onnx(self, path: str) -> None:
         if ort is None:
-            logger.warning("onnxruntime is unavailable — predictions will be random")
-            return
+            raise ModelUnavailableError("onnxruntime is unavailable")
         if not os.path.exists(path):
-            logger.warning("ONNX model file not found at %s — predictions will be random", path)
-            return
+            raise ModelUnavailableError(f"ONNX model file not found at {path}")
         self._onnx_session = ort.InferenceSession(
             path,
             providers=["CPUExecutionProvider"],
@@ -94,7 +101,7 @@ class GemSpotModel:
                 self._triton_output_name,
             )
         except Exception as exc:
-            logger.warning("Triton model unavailable at %s: %s", metadata_url, exc)
+            raise ModelUnavailableError(f"Triton model unavailable at {metadata_url}: {exc}") from exc
 
     @property
     def is_loaded(self) -> bool:
@@ -114,7 +121,9 @@ class GemSpotModel:
             dmat = xgb.DMatrix(features, feature_names=ALL_FEATURE_NAMES)
             return self._booster.predict(dmat).tolist()
 
-        return np.random.uniform(0.3, 0.95, size=len(features)).tolist()
+        raise ModelUnavailableError(
+            f"Model backend '{self.backend}' is not loaded for version '{MODEL_VERSION}'"
+        )
 
     def _predict_scores_triton(self, features: np.ndarray) -> list[float]:
         infer_url = f"{TRITON_URL}/v2/models/{TRITON_MODEL_NAME}/infer"

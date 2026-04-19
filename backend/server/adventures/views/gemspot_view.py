@@ -12,11 +12,16 @@ import time
 
 import requests as http_requests
 from django.conf import settings
+from django.http import HttpResponse
 from rest_framework import viewsets
 from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated
+from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
+from adventures.gemspot_monitoring import (
+    DEFAULT_TRIGGER_WINDOW_SECONDS,
+    gemspot_monitoring_store,
+)
 from ml_recommendations.models import MLLocation, MLUser, VibeDictionary
 
 logger = logging.getLogger(__name__)
@@ -80,6 +85,20 @@ def _get_ml_url() -> str:
 def _get_ml_api_url() -> str:
     """Kafka-producer gateway (ml-api) — writes events to Redpanda."""
     return getattr(settings, "ML_API_URL", "http://localhost:8100")
+
+
+def _get_baseline_model_version() -> str | None:
+    configured = getattr(settings, "GEMSPOT_BASELINE_MODEL_VERSION", None)
+    if configured:
+        return configured
+    configured = getattr(settings, "BASELINE_MODEL_VERSION", None)
+    return configured or None
+
+
+def _extract_model_version(request, fallback: str = "unknown") -> str:
+    payload_version = request.data.get("model_version") if hasattr(request, "data") else None
+    header_version = request.headers.get("X-GemSpot-Model-Version")
+    return payload_version or header_version or fallback
 
 
 class GemSpotViewSet(viewsets.ViewSet):
@@ -164,6 +183,15 @@ class GemSpotViewSet(viewsets.ViewSet):
         candidates = list(candidates_qs)
 
         if not candidates:
+            gemspot_monitoring_store.record_recommendation(
+                model_version="n/a",
+                status="no_candidates",
+                latency_ms=0.0,
+                impressions=0,
+                fallback_used=False,
+                stage1_candidates=0,
+                candidates_scored=0,
+            )
             return Response(
                 {
                     "gem_cards": [],
@@ -226,6 +254,15 @@ class GemSpotViewSet(viewsets.ViewSet):
                 }
                 for c in candidate_payload[:top_k]
             ]
+            gemspot_monitoring_store.record_recommendation(
+                model_version="fallback",
+                status="service_unreachable",
+                latency_ms=0.0,
+                impressions=len(fallback_cards),
+                fallback_used=True,
+                stage1_candidates=len(candidates),
+                candidates_scored=len(candidate_payload),
+            )
             return Response(
                 {
                     "gem_cards": fallback_cards,
@@ -238,11 +275,29 @@ class GemSpotViewSet(viewsets.ViewSet):
             )
         except Exception as e:
             logger.error("ML service error: %s", e)
+            gemspot_monitoring_store.record_recommendation(
+                model_version="error",
+                status="scoring_failed",
+                latency_ms=(time.perf_counter() - t0) * 1000,
+                impressions=0,
+                fallback_used=False,
+                stage1_candidates=len(candidates),
+                candidates_scored=len(candidate_payload),
+            )
             return Response({"error": "ML scoring failed. Please try again later."}, status=502)
 
         elapsed = (time.perf_counter() - t0) * 1000
         ml_data["stage1_candidates"] = len(candidates)
         ml_data["total_time_ms"] = round(elapsed, 2)
+        gemspot_monitoring_store.record_recommendation(
+            model_version=ml_data.get("model_version", "unknown"),
+            status="served",
+            latency_ms=elapsed,
+            impressions=len(ml_data.get("gem_cards", [])),
+            fallback_used=False,
+            stage1_candidates=len(candidates),
+            candidates_scored=ml_data.get("candidates_scored", len(candidate_payload)),
+        )
 
         return Response(ml_data)
 
@@ -331,6 +386,10 @@ class GemSpotViewSet(viewsets.ViewSet):
             return Response({"error": "Failed to record rating."}, status=502)
 
         will_visit = 1 if rating >= 4 else 0
+        gemspot_monitoring_store.record_rating(
+            model_version=_extract_model_version(request),
+            rating=rating,
+        )
         logger.info("GemSpot rate: user=%s gmap_id=%s rating=%s", user_id, gmap_id, rating)
         return Response({"status": "recorded", "will_visit": will_visit})
 
@@ -375,6 +434,7 @@ class GemSpotViewSet(viewsets.ViewSet):
         except Exception as e:
             logger.warning("ml-api click publish failed (non-fatal): %s", e)
 
+        gemspot_monitoring_store.record_click(model_version=_extract_model_version(request))
         return Response({"status": "recorded"})
 
     @action(detail=False, methods=["post"])
@@ -426,5 +486,73 @@ class GemSpotViewSet(viewsets.ViewSet):
             logger.error("ml-api comment publish failed: %s", e)
             return Response({"error": "Failed to submit comment."}, status=502)
 
+        gemspot_monitoring_store.record_comment(model_version=_extract_model_version(request))
         logger.info("GemSpot comment: user=%s gmap_id=%s", user_id, gmap_id)
         return Response({"status": "recorded"})
+
+    @action(detail=False, methods=["get"], url_path="monitoring/feedback-summary")
+    def feedback_summary(self, request):
+        current_model_version = request.query_params.get("model_version") or "unknown"
+        baseline_model_version = (
+            request.query_params.get("baseline_model_version") or _get_baseline_model_version()
+        )
+        window_seconds = int(
+            request.query_params.get("window_seconds", DEFAULT_TRIGGER_WINDOW_SECONDS)
+        )
+        return Response(
+            gemspot_monitoring_store.summarize(
+                current_model_version=current_model_version,
+                baseline_model_version=baseline_model_version,
+                window_seconds=window_seconds,
+            )
+        )
+
+    @action(detail=False, methods=["get"], url_path="monitoring/triggers")
+    def monitoring_triggers(self, request):
+        current_model_version = request.query_params.get("model_version") or "unknown"
+        baseline_model_version = (
+            request.query_params.get("baseline_model_version") or _get_baseline_model_version()
+        )
+        window_seconds = int(
+            request.query_params.get("window_seconds", DEFAULT_TRIGGER_WINDOW_SECONDS)
+        )
+        serving_summary = {}
+        try:
+            serving_response = http_requests.get(
+                f"{_get_ml_url()}/monitoring/summary",
+                timeout=5,
+            )
+            serving_response.raise_for_status()
+            serving_summary = serving_response.json()
+        except Exception as exc:
+            serving_summary = {
+                "current": {
+                    "model_version": current_model_version,
+                    "request_count": 0,
+                    "error_rate": 1.0,
+                    "latency_p95_ms": 0.0,
+                    "score_mean": None,
+                    "topk_ratio_mean": None,
+                },
+                "comparison": None,
+                "error": str(exc),
+            }
+
+        return Response(
+            gemspot_monitoring_store.evaluate_triggers(
+                current_model_version=current_model_version,
+                baseline_model_version=baseline_model_version,
+                window_seconds=window_seconds,
+                serving_summary=serving_summary,
+            )
+        )
+
+    @action(
+        detail=False,
+        methods=["get"],
+        url_path="metrics",
+        permission_classes=[AllowAny],
+    )
+    def metrics(self, request):
+        payload, content_type = gemspot_monitoring_store.prometheus_payload()
+        return HttpResponse(payload, content_type=content_type)

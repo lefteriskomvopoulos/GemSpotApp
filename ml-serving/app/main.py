@@ -13,10 +13,12 @@ import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi import HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 
-from .config import LOG_LEVEL, DEFAULT_TOP_K
-from .model import model, MODEL_VERSION, ALL_FEATURE_NAMES
+from .config import BASELINE_MODEL_VERSION, DEFAULT_TOP_K, LOG_LEVEL, MONITORING_WINDOW_SECONDS
+from .model import ALL_FEATURE_NAMES, MODEL_VERSION, ModelUnavailableError, model
+from .monitoring import monitoring_store
 from .schemas import (
     HealthResponse,
     ModelInfoResponse,
@@ -33,7 +35,15 @@ logger = logging.getLogger("gemspot")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("Loading GemSpot XGBoost model …")
-    model.load()
+    try:
+        model.load()
+    except Exception:
+        logger.exception("GemSpot model failed to load")
+    monitoring_store.record_model_state(
+        model_version=MODEL_VERSION,
+        backend=model.backend,
+        loaded=model.is_loaded,
+    )
     yield
     logger.info("Shutting down GemSpot ML service")
 
@@ -58,10 +68,39 @@ app.add_middleware(
 
 @app.get("/health", response_model=HealthResponse)
 async def health():
+    monitoring_store.record_model_state(
+        model_version=MODEL_VERSION,
+        backend=model.backend,
+        loaded=model.is_loaded,
+    )
     return HealthResponse(
-        status="healthy",
+        status="healthy" if model.is_loaded else "degraded",
         model_loaded=model.is_loaded,
         model_version=MODEL_VERSION if model.is_loaded else None,
+    )
+
+
+@app.get("/ready", response_model=HealthResponse)
+async def ready():
+    monitoring_store.record_model_state(
+        model_version=MODEL_VERSION,
+        backend=model.backend,
+        loaded=model.is_loaded,
+    )
+    if not model.is_loaded:
+        monitoring_store.record_model_unavailable(model_version=MODEL_VERSION)
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "status": "unready",
+                "model_loaded": False,
+                "model_version": MODEL_VERSION,
+            },
+        )
+    return HealthResponse(
+        status="ready",
+        model_loaded=True,
+        model_version=MODEL_VERSION,
     )
 
 
@@ -80,23 +119,79 @@ async def model_info():
 @app.post("/recommend", response_model=RecommendResponse)
 async def recommend(req: RecommendRequest):
     t0 = time.perf_counter()
+    monitoring_store.record_model_state(
+        model_version=MODEL_VERSION,
+        backend=model.backend,
+        loaded=model.is_loaded,
+    )
 
     candidates = req.candidates or []
+    if not model.is_loaded:
+        elapsed = (time.perf_counter() - t0) * 1000
+        monitoring_store.record_model_unavailable(model_version=MODEL_VERSION)
+        monitoring_store.record_request(
+            endpoint="/recommend",
+            model_version=MODEL_VERSION,
+            status_code=503,
+            latency_ms=elapsed,
+            candidates_scored=len(candidates),
+            results_returned=0,
+            scores=[],
+            error_type="model_unavailable",
+        )
+        raise HTTPException(status_code=503, detail="Model is not loaded")
 
-    # Score candidates through the XGBoost model
-    gem_cards = model.score_candidates(
-        candidates=candidates,
-        user_lat=req.latitude,
-        user_lon=req.longitude,
-        user_total_visits=req.user_total_visits,
-        user_personal_preferences=req.user_personal_preferences,
-    )
+    try:
+        # Score candidates through the XGBoost model
+        gem_cards = model.score_candidates(
+            candidates=candidates,
+            user_lat=req.latitude,
+            user_lon=req.longitude,
+            user_total_visits=req.user_total_visits,
+            user_personal_preferences=req.user_personal_preferences,
+        )
+    except ModelUnavailableError as exc:
+        elapsed = (time.perf_counter() - t0) * 1000
+        monitoring_store.record_model_unavailable(model_version=MODEL_VERSION)
+        monitoring_store.record_request(
+            endpoint="/recommend",
+            model_version=MODEL_VERSION,
+            status_code=503,
+            latency_ms=elapsed,
+            candidates_scored=len(candidates),
+            results_returned=0,
+            scores=[],
+            error_type="model_unavailable",
+        )
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        elapsed = (time.perf_counter() - t0) * 1000
+        monitoring_store.record_request(
+            endpoint="/recommend",
+            model_version=MODEL_VERSION,
+            status_code=500,
+            latency_ms=elapsed,
+            candidates_scored=len(candidates),
+            results_returned=0,
+            scores=[],
+            error_type="inference_failure",
+        )
+        raise HTTPException(status_code=500, detail="Model inference failed") from exc
 
     # Apply top-k limit
     top_k = min(req.top_k, DEFAULT_TOP_K, len(gem_cards)) if gem_cards else 0
     gem_cards = gem_cards[:top_k] if top_k else gem_cards[:req.top_k]
 
     elapsed = (time.perf_counter() - t0) * 1000
+    monitoring_store.record_request(
+        endpoint="/recommend",
+        model_version=MODEL_VERSION,
+        status_code=200,
+        latency_ms=elapsed,
+        candidates_scored=len(candidates),
+        results_returned=len(gem_cards),
+        scores=[card.score for card in gem_cards],
+    )
 
     return RecommendResponse(
         gem_cards=gem_cards,
@@ -104,3 +199,18 @@ async def recommend(req: RecommendRequest):
         inference_time_ms=round(elapsed, 2),
         candidates_scored=len(candidates),
     )
+
+
+@app.get("/monitoring/summary")
+async def monitoring_summary():
+    return monitoring_store.summarize(
+        current_model_version=MODEL_VERSION,
+        baseline_model_version=BASELINE_MODEL_VERSION,
+        window_seconds=MONITORING_WINDOW_SECONDS,
+    )
+
+
+@app.get("/metrics")
+async def metrics():
+    payload, content_type = monitoring_store.prometheus_payload()
+    return Response(content=payload, media_type=content_type)

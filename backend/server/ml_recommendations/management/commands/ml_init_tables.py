@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS rates (
 CREATE INDEX IF NOT EXISTS idx_clicks_lookup ON clicks(user_id, location_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_comments_lookup ON comments(user_id, location_id, timestamp);
 CREATE INDEX IF NOT EXISTS idx_rates_lookup ON rates(user_id, location_id, timestamp);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rates_user_location ON rates(user_id, location_id);
 """
 
 
