@@ -17,7 +17,6 @@ import xgboost as xgb
 
 from .config import (
     MODEL_PATH,
-    MODEL_VERSION,
     ONNX_MODEL_PATH,
     SERVING_BACKEND,
     TRITON_MODEL_NAME,
@@ -50,16 +49,36 @@ class GemSpotModel:
         self._triton_output_name: Optional[str] = None
         self._loaded = False
         self.backend = SERVING_BACKEND if SERVING_BACKEND in SUPPORTED_BACKENDS else "xgboost"
+        self.model_version = "unknown"
+        self.model_path = MODEL_PATH
+        self.onnx_model_path = ONNX_MODEL_PATH
         if self.backend != SERVING_BACKEND:
             logger.warning("Unknown serving backend '%s', defaulting to xgboost", SERVING_BACKEND)
 
-    def load(self, path: str | None = None) -> None:
+    def load(
+        self,
+        path: str | None = None,
+        *,
+        onnx_path: str | None = None,
+        backend: str | None = None,
+        model_version: str | None = None,
+    ) -> None:
+        self._booster = None
+        self._onnx_session = None
+        self._triton_output_name = None
+        self._loaded = False
+        if backend:
+            self.backend = backend if backend in SUPPORTED_BACKENDS else "xgboost"
+        self.model_path = path or MODEL_PATH
+        self.onnx_model_path = onnx_path or ONNX_MODEL_PATH
+        if model_version:
+            self.model_version = model_version
         if self.backend == "triton":
             self._load_triton()
         elif self.backend == "onnx":
-            self._load_onnx(path or ONNX_MODEL_PATH)
+            self._load_onnx(self.onnx_model_path)
         else:
-            self._load_xgboost(path or MODEL_PATH)
+            self._load_xgboost(self.model_path)
 
     def _load_xgboost(self, path: str) -> None:
         if not os.path.exists(path):
@@ -122,7 +141,7 @@ class GemSpotModel:
             return self._booster.predict(dmat).tolist()
 
         raise ModelUnavailableError(
-            f"Model backend '{self.backend}' is not loaded for version '{MODEL_VERSION}'"
+            f"Model backend '{self.backend}' is not loaded for version '{self.model_version}'"
         )
 
     def _predict_scores_triton(self, features: np.ndarray) -> list[float]:

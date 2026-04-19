@@ -87,6 +87,10 @@ def _get_ml_api_url() -> str:
     return getattr(settings, "ML_API_URL", "http://localhost:8100")
 
 
+def _get_ml_admin_token() -> str | None:
+    return getattr(settings, "MODEL_ADMIN_TOKEN", None) or None
+
+
 def _get_baseline_model_version() -> str | None:
     configured = getattr(settings, "GEMSPOT_BASELINE_MODEL_VERSION", None)
     if configured:
@@ -545,6 +549,87 @@ class GemSpotViewSet(viewsets.ViewSet):
                 window_seconds=window_seconds,
                 serving_summary=serving_summary,
             )
+        )
+
+    @action(detail=False, methods=["post"], url_path="monitoring/actuate")
+    def monitoring_actuate(self, request):
+        current_model_version = request.data.get("model_version") or "unknown"
+        baseline_model_version = request.data.get("baseline_model_version") or _get_baseline_model_version()
+        window_seconds = int(
+            request.data.get("window_seconds", DEFAULT_TRIGGER_WINDOW_SECONDS)
+        )
+        serving_summary = {}
+        try:
+            serving_response = http_requests.get(
+                f"{_get_ml_url()}/monitoring/summary",
+                timeout=5,
+            )
+            serving_response.raise_for_status()
+            serving_summary = serving_response.json()
+        except Exception as exc:
+            serving_summary = {
+                "current": {
+                    "model_version": current_model_version,
+                    "request_count": 0,
+                    "error_rate": 1.0,
+                    "latency_p95_ms": 0.0,
+                    "score_mean": None,
+                    "topk_ratio_mean": None,
+                },
+                "comparison": None,
+                "error": str(exc),
+            }
+
+        decision = gemspot_monitoring_store.evaluate_triggers(
+            current_model_version=current_model_version,
+            baseline_model_version=baseline_model_version,
+            window_seconds=window_seconds,
+            serving_summary=serving_summary,
+        )
+
+        action_taken = "none"
+        actuator_response = None
+        headers = {}
+        admin_token = _get_ml_admin_token()
+        if admin_token:
+            headers["X-Model-Admin-Token"] = admin_token
+
+        try:
+            if decision["decision"] == "rollback":
+                actuator = http_requests.post(
+                    f"{_get_ml_url()}/admin/rollback",
+                    headers=headers,
+                    timeout=10,
+                )
+                actuator.raise_for_status()
+                actuator_response = actuator.json()
+                action_taken = "rollback_executed"
+            elif decision["decision"] == "promote":
+                actuator = http_requests.post(
+                    f"{_get_ml_url()}/admin/promote",
+                    headers=headers,
+                    timeout=10,
+                )
+                actuator.raise_for_status()
+                actuator_response = actuator.json()
+                action_taken = "promote_executed"
+        except Exception as exc:
+            return Response(
+                {
+                    "status": "actuation_failed",
+                    "decision": decision,
+                    "error": str(exc),
+                },
+                status=502,
+            )
+
+        return Response(
+            {
+                "status": "actuated",
+                "action_taken": action_taken,
+                "decision": decision,
+                "actuator_response": actuator_response,
+            }
         )
 
     @action(
