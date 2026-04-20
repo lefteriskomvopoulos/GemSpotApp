@@ -179,6 +179,7 @@ async def recommend(req: RecommendRequest):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         elapsed = (time.perf_counter() - t0) * 1000
+        logger.exception("Inference error: %s", exc)
         monitoring_store.record_request(
             endpoint="/recommend",
             model_version=model.model_version,

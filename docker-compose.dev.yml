@@ -382,13 +382,16 @@ services:
     container_name: adventurelog-ml-serving
     restart: unless-stopped
     environment:
-      - MODEL_PATH=/models/gemspot_xgb.json
-      - MODEL_VERSION=mock-v1.0
-      - STABLE_MODEL_VERSION=mock-v1.0
+      - MODEL_PATH=/models/xgboost_v2.joblib
+      - MODEL_VERSION=staging-v1
+      - STABLE_MODEL_VERSION=staging-v1
       - MODEL_STATE_PATH=/models/model_state.json
       - MODEL_ADMIN_TOKEN=${MODEL_ADMIN_TOKEN:-changeme-serving-token}
       - REDIS_URL=redis://redis:6379/0
       - LOG_LEVEL=INFO
+      - MLFLOW_URL=http://129.114.25.160:8000
+      - MLFLOW_MODEL_NAME=proj10AdventureLogModel
+      - MLFLOW_MODEL_ALIAS=staging
     ports:
       - "${ML_SERVING_PORT:-8050}:8000"
     volumes:

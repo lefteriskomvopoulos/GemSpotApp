@@ -37,26 +37,37 @@ def _get_vibe_vocab() -> dict[int, str]:
     return _VIBE_VOCAB
 
 
-def _vibe_tags_from_vector(vector_raw, top_k: int = 3) -> list[str]:
-    """Convert a stored float-vector to the top-k vibe name strings."""
+def _parse_vibe_vector(vector_raw) -> list[float] | None:
+    """
+    Return the raw 20-float vibe vector from the stored JSONB field.
+    Handles both proper JSON arrays and double-encoded strings
+    (stream consumer writes json.dumps(list) into the JSONB column).
+    """
     if not vector_raw:
-        return []
+        return None
     import json as _j
-    # Handle single or double JSON encoding (JSONB may return string-in-string)
     if isinstance(vector_raw, str):
         try:
             vector_raw = _j.loads(vector_raw)
         except (ValueError, TypeError):
-            return []
+            return None
     if isinstance(vector_raw, str):
         try:
             vector_raw = _j.loads(vector_raw)
         except (ValueError, TypeError):
-            return []
-    if not isinstance(vector_raw, list):
+            return None
+    if isinstance(vector_raw, list):
+        return [float(x) for x in vector_raw]
+    return None
+
+
+def _vibe_tags_from_vector(vector_raw, top_k: int = 3) -> list[str]:
+    """Convert a stored float-vector to the top-k vibe name strings (for display only)."""
+    vec = _parse_vibe_vector(vector_raw)
+    if not vec:
         return []
     vocab = _get_vibe_vocab()
-    scored = sorted(enumerate(vector_raw), key=lambda x: x[1], reverse=True)
+    scored = sorted(enumerate(vec), key=lambda x: x[1], reverse=True)
     return [vocab[i] for i, _ in scored[:top_k] if i in vocab]
 
 
@@ -132,7 +143,10 @@ class GemSpotViewSet(viewsets.ViewSet):
                     "category": _parse_category(loc.category),
                     "avg_rating": float(loc.avg_rating or 0),
                     "num_reviews": int(loc.rate_count or 0),
+                    "location_popularity": float(loc.location_popularity or 0),
+                    "category_encoded": loc.category_encoded if isinstance(loc.category_encoded, list) else None,
                     "price": 0,
+                    "vibe_vector": _parse_vibe_vector(loc.vibe_tags),
                     "vibe_tags": _vibe_tags_from_vector(loc.vibe_tags),
                 }
             )

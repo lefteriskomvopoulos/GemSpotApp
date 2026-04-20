@@ -11,11 +11,15 @@ import os
 import time
 from typing import List, Optional
 
+import joblib
 import numpy as np
 import requests
 import xgboost as xgb
 
 from .config import (
+    MLFLOW_MODEL_ALIAS,
+    MLFLOW_MODEL_NAME,
+    MLFLOW_URL,
     MODEL_PATH,
     ONNX_MODEL_PATH,
     SERVING_BACKEND,
@@ -35,6 +39,39 @@ except Exception:  # pragma: no cover - optional dependency at runtime
 
 SUPPORTED_BACKENDS = {"xgboost", "onnx", "triton"}
 
+MLFLOW_ARTIFACT_PATH = "exported_models/xgboost_v2.joblib"
+
+
+def fetch_model_from_mlflow(dest_path: str) -> str:
+    """
+    Resolve the staging alias → run_id → download artifact to dest_path.
+    Returns the MLflow run_id that was downloaded.
+    Raises RuntimeError if MLFLOW_URL is not configured or download fails.
+    """
+    if not MLFLOW_URL:
+        raise RuntimeError("MLFLOW_URL is not configured — cannot fetch model from registry")
+
+    # Step 1: resolve alias → version → run_id
+    alias_url = (
+        f"{MLFLOW_URL}/api/2.0/mlflow/registered-models/alias"
+        f"?name={MLFLOW_MODEL_NAME}&alias={MLFLOW_MODEL_ALIAS}"
+    )
+    resp = requests.get(alias_url, timeout=10)
+    resp.raise_for_status()
+    run_id = resp.json()["model_version"]["run_id"]
+    logger.info("MLflow alias '%s' → run_id=%s", MLFLOW_MODEL_ALIAS, run_id)
+
+    # Step 2: download artifact
+    artifact_url = f"{MLFLOW_URL}/get-artifact?path={MLFLOW_ARTIFACT_PATH}&run_uuid={run_id}"
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    with requests.get(artifact_url, stream=True, timeout=60) as dl:
+        dl.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in dl.iter_content(chunk_size=8192):
+                f.write(chunk)
+    logger.info("Downloaded model artifact → %s (%d bytes)", dest_path, os.path.getsize(dest_path))
+    return run_id
+
 
 class ModelUnavailableError(RuntimeError):
     """Raised when the configured serving backend is not available."""
@@ -45,6 +82,7 @@ class GemSpotModel:
 
     def __init__(self) -> None:
         self._booster: Optional[xgb.Booster] = None
+        self._sklearn_model = None  # joblib-loaded sklearn-wrapped model
         self._onnx_session = None
         self._triton_output_name: Optional[str] = None
         self._loaded = False
@@ -64,6 +102,7 @@ class GemSpotModel:
         model_version: str | None = None,
     ) -> None:
         self._booster = None
+        self._sklearn_model = None
         self._onnx_session = None
         self._triton_output_name = None
         self._loaded = False
@@ -81,12 +120,27 @@ class GemSpotModel:
             self._load_xgboost(self.model_path)
 
     def _load_xgboost(self, path: str) -> None:
+        if not os.path.exists(path) and MLFLOW_URL:
+            logger.info("Model not found locally — fetching from MLflow registry (%s @ %s)…",
+                        MLFLOW_MODEL_NAME, MLFLOW_MODEL_ALIAS)
+            run_id = fetch_model_from_mlflow(path)
+            if not self.model_version or self.model_version == "unknown":
+                self.model_version = run_id[:8]
+
         if not os.path.exists(path):
-            raise ModelUnavailableError(f"XGBoost model file not found at {path}")
-        self._booster = xgb.Booster()
-        self._booster.load_model(path)
-        self._loaded = True
-        logger.info("Loaded XGBoost model from %s", path)
+            raise ModelUnavailableError(f"Model file not found at {path} and MLFLOW_URL is not set")
+
+        # joblib-serialised sklearn pipeline (cloudpickle) — used by MLflow sklearn flavour
+        if path.endswith(".joblib") or path.endswith(".pkl"):
+            self._sklearn_model = joblib.load(path)
+            self._loaded = True
+            logger.info("Loaded joblib model from %s", path)
+        else:
+            # XGBoost native JSON/binary format (mock / legacy)
+            self._booster = xgb.Booster()
+            self._booster.load_model(path)
+            self._loaded = True
+            logger.info("Loaded XGBoost booster from %s", path)
 
     def _load_onnx(self, path: str) -> None:
         if ort is None:
@@ -135,6 +189,14 @@ class GemSpotModel:
             primary = outputs[0]
             scores = np.asarray(primary, dtype=np.float32).reshape(-1)
             return scores.tolist()
+
+        # joblib / sklearn-wrapped model (MLflow sklearn flavour)
+        # features is a named pd.DataFrame — pipeline uses column names for validation
+        if self._sklearn_model is not None:
+            if hasattr(self._sklearn_model, "predict_proba"):
+                proba = self._sklearn_model.predict_proba(features)
+                return proba[:, 1].tolist()
+            return [float(x) for x in self._sklearn_model.predict(features)]
 
         if self._booster is not None:
             dmat = xgb.DMatrix(features, feature_names=ALL_FEATURE_NAMES)
