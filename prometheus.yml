@@ -18,3 +18,15 @@ scrape_configs:
     honor_labels: true
     static_configs:
       - targets: ['pushgateway:9091']
+
+  # GemSpot serving service metrics
+  - job_name: 'gemspot-serving'
+    metrics_path: /metrics
+    static_configs:
+      - targets: ['ml-serving:8000']
+
+  # GemSpot app-level feedback metrics exposed by Django
+  - job_name: 'gemspot-app'
+    metrics_path: /api/gemspot/metrics/
+    static_configs:
+      - targets: ['server:8000']
