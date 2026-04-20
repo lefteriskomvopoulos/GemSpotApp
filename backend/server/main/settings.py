@@ -405,5 +405,7 @@ STRAVA_CLIENT_SECRET = getenv('STRAVA_CLIENT_SECRET', '')
 
 # GemSpot ML Serving
 ML_SERVING_URL = getenv('ML_SERVING_URL', 'http://localhost:8050')
+MODEL_ADMIN_TOKEN = getenv('MODEL_ADMIN_TOKEN', '')
+GEMSPOT_BASELINE_MODEL_VERSION = getenv('GEMSPOT_BASELINE_MODEL_VERSION', '')
 # ML event pipeline (Kafka producer gateway)
 ML_API_URL = getenv('ML_API_URL', 'http://localhost:8100')

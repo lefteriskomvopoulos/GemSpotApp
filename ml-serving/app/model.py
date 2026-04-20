@@ -11,11 +11,21 @@ import os
 import time
 from typing import List, Optional
 
+import joblib
 import numpy as np
 import requests
 import xgboost as xgb
 
-from .config import MODEL_PATH, ONNX_MODEL_PATH, SERVING_BACKEND, TRITON_MODEL_NAME, TRITON_URL
+from .config import (
+    MLFLOW_MODEL_ALIAS,
+    MLFLOW_MODEL_NAME,
+    MLFLOW_URL,
+    MODEL_PATH,
+    ONNX_MODEL_PATH,
+    SERVING_BACKEND,
+    TRITON_MODEL_NAME,
+    TRITON_URL,
+)
 from .inference_utils import ALL_FEATURE_NAMES, build_feature_matrix, build_gem_cards
 from .schemas import CandidateDestination, GemCard
 from .vibe_tags import NUM_VIBE_TAGS
@@ -27,8 +37,44 @@ try:
 except Exception:  # pragma: no cover - optional dependency at runtime
     ort = None
 
-MODEL_VERSION = "mock-v1.0"
 SUPPORTED_BACKENDS = {"xgboost", "onnx", "triton"}
+
+MLFLOW_ARTIFACT_PATH = "exported_models/xgboost_v2.joblib"
+
+
+def fetch_model_from_mlflow(dest_path: str) -> str:
+    """
+    Resolve the staging alias → run_id → download artifact to dest_path.
+    Returns the MLflow run_id that was downloaded.
+    Raises RuntimeError if MLFLOW_URL is not configured or download fails.
+    """
+    if not MLFLOW_URL:
+        raise RuntimeError("MLFLOW_URL is not configured — cannot fetch model from registry")
+
+    # Step 1: resolve alias → version → run_id
+    alias_url = (
+        f"{MLFLOW_URL}/api/2.0/mlflow/registered-models/alias"
+        f"?name={MLFLOW_MODEL_NAME}&alias={MLFLOW_MODEL_ALIAS}"
+    )
+    resp = requests.get(alias_url, timeout=10)
+    resp.raise_for_status()
+    run_id = resp.json()["model_version"]["run_id"]
+    logger.info("MLflow alias '%s' → run_id=%s", MLFLOW_MODEL_ALIAS, run_id)
+
+    # Step 2: download artifact
+    artifact_url = f"{MLFLOW_URL}/get-artifact?path={MLFLOW_ARTIFACT_PATH}&run_uuid={run_id}"
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)
+    with requests.get(artifact_url, stream=True, timeout=60) as dl:
+        dl.raise_for_status()
+        with open(dest_path, "wb") as f:
+            for chunk in dl.iter_content(chunk_size=8192):
+                f.write(chunk)
+    logger.info("Downloaded model artifact → %s (%d bytes)", dest_path, os.path.getsize(dest_path))
+    return run_id
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when the configured serving backend is not available."""
 
 
 class GemSpotModel:
@@ -36,37 +82,71 @@ class GemSpotModel:
 
     def __init__(self) -> None:
         self._booster: Optional[xgb.Booster] = None
+        self._sklearn_model = None  # joblib-loaded sklearn-wrapped model
         self._onnx_session = None
         self._triton_output_name: Optional[str] = None
         self._loaded = False
         self.backend = SERVING_BACKEND if SERVING_BACKEND in SUPPORTED_BACKENDS else "xgboost"
+        self.model_version = "unknown"
+        self.model_path = MODEL_PATH
+        self.onnx_model_path = ONNX_MODEL_PATH
         if self.backend != SERVING_BACKEND:
             logger.warning("Unknown serving backend '%s', defaulting to xgboost", SERVING_BACKEND)
 
-    def load(self, path: str | None = None) -> None:
+    def load(
+        self,
+        path: str | None = None,
+        *,
+        onnx_path: str | None = None,
+        backend: str | None = None,
+        model_version: str | None = None,
+    ) -> None:
+        self._booster = None
+        self._sklearn_model = None
+        self._onnx_session = None
+        self._triton_output_name = None
+        self._loaded = False
+        if backend:
+            self.backend = backend if backend in SUPPORTED_BACKENDS else "xgboost"
+        self.model_path = path or MODEL_PATH
+        self.onnx_model_path = onnx_path or ONNX_MODEL_PATH
+        if model_version:
+            self.model_version = model_version
         if self.backend == "triton":
             self._load_triton()
         elif self.backend == "onnx":
-            self._load_onnx(path or ONNX_MODEL_PATH)
+            self._load_onnx(self.onnx_model_path)
         else:
-            self._load_xgboost(path or MODEL_PATH)
+            self._load_xgboost(self.model_path)
 
     def _load_xgboost(self, path: str) -> None:
+        if not os.path.exists(path) and MLFLOW_URL:
+            logger.info("Model not found locally — fetching from MLflow registry (%s @ %s)…",
+                        MLFLOW_MODEL_NAME, MLFLOW_MODEL_ALIAS)
+            run_id = fetch_model_from_mlflow(path)
+            if not self.model_version or self.model_version == "unknown":
+                self.model_version = run_id[:8]
+
         if not os.path.exists(path):
-            logger.warning("XGBoost model file not found at %s — predictions will be random", path)
-            return
-        self._booster = xgb.Booster()
-        self._booster.load_model(path)
-        self._loaded = True
-        logger.info("Loaded XGBoost model from %s", path)
+            raise ModelUnavailableError(f"Model file not found at {path} and MLFLOW_URL is not set")
+
+        # joblib-serialised sklearn pipeline (cloudpickle) — used by MLflow sklearn flavour
+        if path.endswith(".joblib") or path.endswith(".pkl"):
+            self._sklearn_model = joblib.load(path)
+            self._loaded = True
+            logger.info("Loaded joblib model from %s", path)
+        else:
+            # XGBoost native JSON/binary format (mock / legacy)
+            self._booster = xgb.Booster()
+            self._booster.load_model(path)
+            self._loaded = True
+            logger.info("Loaded XGBoost booster from %s", path)
 
     def _load_onnx(self, path: str) -> None:
         if ort is None:
-            logger.warning("onnxruntime is unavailable — predictions will be random")
-            return
+            raise ModelUnavailableError("onnxruntime is unavailable")
         if not os.path.exists(path):
-            logger.warning("ONNX model file not found at %s — predictions will be random", path)
-            return
+            raise ModelUnavailableError(f"ONNX model file not found at {path}")
         self._onnx_session = ort.InferenceSession(
             path,
             providers=["CPUExecutionProvider"],
@@ -94,7 +174,7 @@ class GemSpotModel:
                 self._triton_output_name,
             )
         except Exception as exc:
-            logger.warning("Triton model unavailable at %s: %s", metadata_url, exc)
+            raise ModelUnavailableError(f"Triton model unavailable at {metadata_url}: {exc}") from exc
 
     @property
     def is_loaded(self) -> bool:
@@ -110,11 +190,21 @@ class GemSpotModel:
             scores = np.asarray(primary, dtype=np.float32).reshape(-1)
             return scores.tolist()
 
+        # joblib / sklearn-wrapped model (MLflow sklearn flavour)
+        # features is a named pd.DataFrame — pipeline uses column names for validation
+        if self._sklearn_model is not None:
+            if hasattr(self._sklearn_model, "predict_proba"):
+                proba = self._sklearn_model.predict_proba(features)
+                return proba[:, 1].tolist()
+            return [float(x) for x in self._sklearn_model.predict(features)]
+
         if self._booster is not None:
             dmat = xgb.DMatrix(features, feature_names=ALL_FEATURE_NAMES)
             return self._booster.predict(dmat).tolist()
 
-        return np.random.uniform(0.3, 0.95, size=len(features)).tolist()
+        raise ModelUnavailableError(
+            f"Model backend '{self.backend}' is not loaded for version '{self.model_version}'"
+        )
 
     def _predict_scores_triton(self, features: np.ndarray) -> list[float]:
         infer_url = f"{TRITON_URL}/v2/models/{TRITON_MODEL_NAME}/infer"

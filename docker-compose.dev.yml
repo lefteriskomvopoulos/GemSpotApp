@@ -31,6 +31,7 @@ services:
       - postgres_data:/var/lib/postgresql/data/
       # ML pipeline tables — only applied on a fresh (empty) data volume
       - ../travel_final/init_sql/00_create_app_tables.sql:/docker-entrypoint-initdb.d/10_ml_pipeline_tables.sql
+      - ../travel_final/init_sql/01_create_iceberg_catalog_db.sql:/docker-entrypoint-initdb.d/11_iceberg_catalog.sql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $POSTGRES_USER -d $POSTGRES_DB"]
       interval: 5s
@@ -105,6 +106,18 @@ services:
       mc mb --ignore-existing myminio/agent-datalake
       "
 
+  db-init:
+    image: postgis/postgis:16-3.5
+    container_name: adventurelog-db-init
+    restart: "no"
+    env_file: .env
+    depends_on:
+      db:
+        condition: service_healthy
+    entrypoint: >
+      sh -c "psql postgresql://$$POSTGRES_USER:$$POSTGRES_PASSWORD@db:5432/postgres
+      -c 'CREATE DATABASE iceberg_catalog' 2>&1 | grep -v 'already exists' || true"
+
   etl-job:
     build:
       context: ../travel_final
@@ -116,6 +129,7 @@ services:
       - ENDPOINT_URL=http://minio:9000
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
+      - PUSHGATEWAY_URL=http://pushgateway:9091
       # All 51 states/DC — ETL_STATES omitted so script defaults to _ALL_STATES
       - ETL_NROWS=1000
     volumes:
@@ -249,6 +263,8 @@ services:
       dockerfile: Dockerfile
     container_name: adventurelog-ml-consumer
     restart: unless-stopped
+    ports:
+      - "9100:9100"
     environment:
       - KAFKA_BOOTSTRAP_SERVERS=redpanda:9092
       - KAFKA_TOPICS=adventurelog.clicks,adventurelog.comments,adventurelog.rates
@@ -256,11 +272,11 @@ services:
       - REDIS_PORT=6379
       - DATABASE_URL=postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
       - LOG_LEVEL=INFO
-      # MinIO env vars — only needed for the weekly batch upload (fires after 7 days);
-      # set to dummy values so the boto3 client initialises without error.
-      - ENDPOINT_URL=http://localhost:9000
-      - AWS_ACCESS_KEY_ID=dummy
-      - AWS_SECRET_ACCESS_KEY=dummy
+      - ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=admin
+      - AWS_SECRET_ACCESS_KEY=password
+      - PUSHGATEWAY_URL=http://pushgateway:9091
+      - PROMETHEUS_METRICS_PORT=9100
     depends_on:
       redpanda:
         condition: service_healthy
@@ -268,6 +284,94 @@ services:
         condition: service_healthy
       db:
         condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  batch-pipeline:
+    build:
+      context: ../travel_final/batch_pipeline
+      dockerfile: Dockerfile
+    container_name: adventurelog-batch-pipeline
+    restart: "no"
+    environment:
+      APP_DB_URL: postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
+      ICEBERG_DB_URL: postgresql+psycopg2://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/iceberg_catalog
+      ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: admin
+      AWS_SECRET_ACCESS_KEY: password
+      PUSHGATEWAY_URL: http://pushgateway:9091
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+      db-init:
+        condition: service_completed_successfully
+
+  data-generator:
+    build:
+      context: ../travel_final/data_generator
+      dockerfile: Dockerfile
+    container_name: adventurelog-data-generator
+    environment:
+      - GENERATOR_API_URL=http://ml-api:8000
+      - GENERATOR_DATASET_PATH=/app/data/user_ratings_subset.json
+      - GENERATOR_SPEED_FACTOR=3600.0
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-adventure}:${POSTGRES_PASSWORD:-changeme123}@db:5432/${POSTGRES_DB:-database}
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - PAUSED=true
+    depends_on:
+      ml-api:
+        condition: service_healthy
+    volumes:
+      - ../travel_final/data:/app/data:ro
+
+  # ==========================================
+  # OBSERVABILITY STACK
+  # ==========================================
+
+  pushgateway:
+    image: prom/pushgateway:latest
+    container_name: adventurelog-pushgateway
+    restart: unless-stopped
+    ports:
+      - "9091:9091"
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: adventurelog-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    depends_on:
+      - pushgateway
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: adventurelog-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    depends_on:
+      - prometheus
 
   # ==========================================
   # GEMSPOT ML SERVING
@@ -278,9 +382,16 @@ services:
     container_name: adventurelog-ml-serving
     restart: unless-stopped
     environment:
-      - MODEL_PATH=/models/gemspot_xgb.json
+      - MODEL_PATH=/models/xgboost_v2.joblib
+      - MODEL_VERSION=staging-v1
+      - STABLE_MODEL_VERSION=staging-v1
+      - MODEL_STATE_PATH=/models/model_state.json
+      - MODEL_ADMIN_TOKEN=${MODEL_ADMIN_TOKEN:-changeme-serving-token}
       - REDIS_URL=redis://redis:6379/0
       - LOG_LEVEL=INFO
+      - MLFLOW_URL=http://129.114.25.160:8000
+      - MLFLOW_MODEL_NAME=proj10AdventureLogModel
+      - MLFLOW_MODEL_ALIAS=staging
     ports:
       - "${ML_SERVING_PORT:-8050}:8000"
     volumes:
@@ -289,7 +400,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/ready')"]
       interval: 30s
       timeout: 5s
       start_period: 15s
@@ -302,3 +413,5 @@ volumes:
   redis_data:
   minio_data:
   frontend_node_modules:
+  prometheus_data:
+  grafana_data:

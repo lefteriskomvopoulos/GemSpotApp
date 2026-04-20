@@ -9,18 +9,28 @@ from __future__ import annotations
 import random
 from typing import List
 
-# ── Fixed vibe-tag vocabulary (order matters — matches model feature indices) ──
+# ── Fixed vibe-tag vocabulary (must match ETL/stream-consumer order exactly) ──
 VIBE_TAGS: list[str] = [
     "scenic",
-    "relaxing",
+    "cool",
     "adventurous",
-    "cultural",
     "romantic",
-    "family-friendly",
-    "nightlife",
-    "foodie",
     "historic",
+    "luxurious",
+    "budget",
+    "lively",
+    "cozy",
+    "family-friendly",
+    "relaxing",
+    "foodie",
+    "hidden-gem",
+    "pet-friendly",
     "trendy",
+    "nature",
+    "nightlife",
+    "cultural",
+    "accessible",
+    "clean",
 ]
 
 NUM_VIBE_TAGS = len(VIBE_TAGS)

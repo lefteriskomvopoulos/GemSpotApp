@@ -18,7 +18,10 @@ class CandidateDestination(BaseModel):
     category: str = "general"
     avg_rating: float = 0.0
     num_reviews: int = 0
+    location_popularity: float = 0.0
+    category_encoded: Optional[List[float]] = None
     price: float = 0.0
+    vibe_vector: Optional[List[float]] = None
     vibe_tags: List[str] = Field(default_factory=list)
 
 

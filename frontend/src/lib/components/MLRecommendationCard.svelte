@@ -18,6 +18,7 @@
 		avg_rating: number;
 		location_popularity: number;
 	};
+	export let modelVersion: string = 'unknown';
 
 	let userRating = 0;
 	let hoverRating = 0;
@@ -46,7 +47,7 @@
 			fetch('/api/gemspot/click/', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ gmap_id: location.id })
+				body: JSON.stringify({ gmap_id: location.id, model_version: modelVersion })
 			}).catch(() => {});
 
 			window.open(
@@ -65,7 +66,7 @@
 			const res = await fetch('/api/gemspot/rate/', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ gmap_id: location.id, rating: stars })
+				body: JSON.stringify({ gmap_id: location.id, rating: stars, model_version: modelVersion })
 			});
 			if (res.ok) {
 				ratingSubmitted = true;
@@ -89,7 +90,7 @@
 			const res = await fetch('/api/gemspot/comment/', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ gmap_id: location.id, text })
+				body: JSON.stringify({ gmap_id: location.id, text, model_version: modelVersion })
 			});
 			if (res.ok) {
 				commentSubmitted = true;
