@@ -9,6 +9,7 @@ Endpoints:
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from contextlib import asynccontextmanager
 
@@ -57,6 +58,22 @@ async def lifespan(app: FastAPI):
         backend=model.backend,
         loaded=model.is_loaded,
     )
+
+    def _periodic_summarize():
+        while True:
+            time.sleep(60)
+            try:
+                monitoring_store.summarize(
+                    current_model_version=model.model_version,
+                    baseline_model_version=BASELINE_MODEL_VERSION,
+                    window_seconds=MONITORING_WINDOW_SECONDS,
+                )
+            except Exception:
+                pass
+
+    t = threading.Thread(target=_periodic_summarize, daemon=True, name="monitoring-summarizer")
+    t.start()
+
     yield
     logger.info("Shutting down GemSpot ML service")
 

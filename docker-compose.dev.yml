@@ -323,6 +323,9 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - PAUSED=true
+      - BACKEND_URL=http://server:8000
+      - GEMSPOT_API_KEY=al_AOosJA4jzKn-JnRfyshiyqQGevbwPg-JyVoYrPDPPI8
+      - GEMSPOT_RPS=0.2
     depends_on:
       ml-api:
         condition: service_healthy
@@ -389,7 +392,7 @@ services:
       - MODEL_ADMIN_TOKEN=${MODEL_ADMIN_TOKEN:-changeme-serving-token}
       - REDIS_URL=redis://redis:6379/0
       - LOG_LEVEL=INFO
-      - MLFLOW_URL=http://129.114.25.160:8000
+      - MLFLOW_URL=http://129.114.25.166:8000
       - MLFLOW_MODEL_NAME=proj10AdventureLogModel
       - MLFLOW_MODEL_ALIAS=staging
     ports:
