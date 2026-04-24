@@ -134,6 +134,7 @@ services:
       - ETL_NROWS=1000
     volumes:
       - ../travel_final/etl.py:/app/etl.py
+      - ../travel_final/data:/app/data
     depends_on:
       db:
         condition: service_healthy
